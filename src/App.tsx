@@ -14,7 +14,8 @@ import {
   PieChart,
   Edit2,
   Save,
-  X
+  X,
+  Info
 } from 'lucide-react';
 
 // Tipe Data
@@ -71,20 +72,41 @@ function App() {
     ), [counts]
   );
 
-  // Algoritma OPTIMAL: Ambil semua kecil, lalu lengkapi dengan besar, TEPAT 300.000
-  const findOptimalAllocation = useMemo(() => {
-    // Hitung total uang
-    const totalGross = DENOMINATIONS.reduce((sum, den) => 
-      sum + (den.value * (counts[den.value] || 0)), 0
-    );
+  // Hitung total uang kertas saja (1.000 ke atas)
+  const totalPaperMoney = useMemo(() => 
+    DENOMINATIONS
+      .filter(den => den.type === 'paper')
+      .reduce((sum, den) => 
+        sum + (den.value * (counts[den.value] || 0)), 0
+      ), [counts]
+  );
 
-    // Jika ada alokasi manual, gunakan itu (dengan validasi)
+  // Hitung total koin saja
+  const totalCoinMoney = useMemo(() => 
+    DENOMINATIONS
+      .filter(den => den.type === 'coin')
+      .reduce((sum, den) => 
+        sum + (den.value * (counts[den.value] || 0)), 0
+      ), [counts]
+  );
+
+  // ALGORITMA SEDERHANA: Koin ambil semua, uang kertas cari kombinasi tepat 300.000
+  const findOptimalAllocation = useMemo(() => {
+    // Jika ada alokasi manual, gunakan itu
     const hasManualAllocation = Object.values(manualAllocation).some(count => count > 0);
     
     if (hasManualAllocation) {
+      return calculateManualAllocation();
+    }
+
+    return calculateAutomaticAllocation();
+    
+    // Fungsi untuk alokasi manual
+    function calculateManualAllocation() {
       const allocation: AllocationItem[] = [];
       let totalAllocated = 0;
 
+      // Proses semua pecahan (termasuk koin)
       DENOMINATIONS.forEach(den => {
         const manualCount = manualAllocation[den.value] || 0;
         const availableCount = counts[den.value] || 0;
@@ -103,10 +125,214 @@ function App() {
         }
       });
 
-      // Batasi maksimal 300.000
+      // Validasi tidak melebihi 300.000
       if (totalAllocated > MODAL_TARGET) {
-        // Kurangi dari yang terbesar jika melebihi
-        allocation.sort((a, b) => b.value - a.value);
+        return adjustAllocationToTarget(allocation, totalAllocated);
+      }
+
+      const smallMoneyUsed = allocation
+        .filter(item => item.type === 'coin' || item.value <= 5000)
+        .reduce((sum, item) => sum + item.total, 0);
+
+      return {
+        allocation,
+        totalAllocated,
+        isExact: totalAllocated >= MODAL_TARGET,
+        remainingTarget: Math.max(0, MODAL_TARGET - totalAllocated),
+        smallMoneyUsed
+      };
+    }
+    
+    // Fungsi untuk alokasi otomatis (KOIN AMBIL SEMUA, kertas dicari kombinasi)
+    function calculateAutomaticAllocation() {
+  // FASE 1: Ambil semua koin (tetap)
+  const coinsAllocation = DENOMINATIONS
+    .filter(den => den.type === 'coin')
+    .map(den => {
+      const count = counts[den.value] || 0;
+      return {
+        label: den.label,
+        count: count,
+        total: den.value * count,
+        type: den.type,
+        value: den.value
+      };
+    })
+    .filter(item => item.count > 0);
+  
+  const totalCoinsTaken = coinsAllocation.reduce((sum, item) => sum + item.total, 0);
+  
+  // FASE 2: Hitung target untuk uang kertas
+  let paperTarget = MODAL_TARGET - totalCoinsTaken;
+  
+  // Jika koin sudah melebihi 300.000, hanya ambil koin saja
+  if (paperTarget <= 0) {
+    return {
+      allocation: coinsAllocation,
+      totalAllocated: totalCoinsTaken,
+      isExact: totalCoinsTaken >= MODAL_TARGET,
+      remainingTarget: Math.max(0, MODAL_TARGET - totalCoinsTaken),
+      smallMoneyUsed: totalCoinsTaken
+    };
+  }
+  
+  // FASE 3: ALGORITMA KNAPSACK untuk cari kombinasi uang kertas TEPAT paperTarget
+  // Siapkan semua uang kertas yang tersedia
+  const availablePapers: Array<{value: number; count: number; label: string}> = [];
+  
+  DENOMINATIONS
+    .filter(den => den.type === 'paper')
+    .forEach(den => {
+      const count = counts[den.value] || 0;
+      if (count > 0) {
+        availablePapers.push({
+          value: den.value,
+          count: count,
+          label: den.label
+        });
+      }
+    });
+  
+  // Gunakan algoritma DP untuk mencari kombinasi yang mendekati target
+  const paperAllocation = findExactCombination(availablePapers, paperTarget);
+  
+  // Gabungkan koin dan uang kertas
+  const allocation = [...coinsAllocation, ...paperAllocation];
+  const totalAllocated = allocation.reduce((sum, item) => sum + item.total, 0);
+  
+  const smallMoneyUsed = allocation
+    .filter(item => item.type === 'coin' || item.value <= 5000)
+    .reduce((sum, item) => sum + item.total, 0);
+  
+  return {
+    allocation: allocation.sort((a, b) => a.value - b.value),
+    totalAllocated,
+    isExact: totalAllocated >= MODAL_TARGET,
+    remainingTarget: Math.max(0, MODAL_TARGET - totalAllocated),
+    smallMoneyUsed
+  };
+}
+
+
+// Fungsi baru: Algoritma Knapsack untuk mencari kombinasi tepat
+function findExactCombination(
+  papers: Array<{value: number; count: number; label: string}>,
+  target: number
+): AllocationItem[] {
+  if (target <= 0) return [];
+  
+  // Buat array dari semua kemungkinan uang kertas
+  const allItems: Array<{value: number; label: string}> = [];
+  
+  papers.forEach(paper => {
+    for (let i = 0; i < Math.min(paper.count, 10); i++) { // Batasi maks 10 per pecahan
+      allItems.push({
+        value: paper.value,
+        label: paper.label
+      });
+    }
+  });
+  
+  // DP array: dp[amount] = kombinasi untuk mencapai amount
+  const dp: Array<AllocationItem[] | null> = new Array(target + 1).fill(null);
+  dp[0] = []; // 0 bisa dicapai dengan kombinasi kosong
+  
+  // Iterasi semua item
+  for (const item of allItems) {
+    // Iterasi dari target ke item.value (mundur untuk menghindari reuse)
+    for (let amount = target; amount >= item.value; amount--) {
+      if (dp[amount - item.value] !== null) {
+        const newCombination = [...(dp[amount - item.value] || [])];
+        
+        // Cari apakah item ini sudah ada di kombinasi
+        const existingIndex = newCombination.findIndex(x => x.value === item.value);
+        if (existingIndex >= 0) {
+          newCombination[existingIndex].count += 1;
+          newCombination[existingIndex].total += item.value;
+        } else {
+          newCombination.push({
+            label: item.label,
+            count: 1,
+            total: item.value,
+            type: 'paper',
+            value: item.value
+          });
+        }
+        
+        // Update jika lebih dekat ke target
+        if (dp[amount] === null || 
+            Math.abs(amount - target) < Math.abs(dp[amount]!.reduce((sum, i) => sum + i.total, 0) - target)) {
+          dp[amount] = newCombination;
+        }
+      }
+    }
+  }
+  
+  // Cari kombinasi terbaik (yang paling dekat dengan target)
+  let bestCombination: AllocationItem[] = [];
+  let bestDiff = Infinity;
+  
+  for (let amount = 0; amount <= target; amount++) {
+    if (dp[amount] !== null) {
+      const combination = dp[amount]!;
+      const total = combination.reduce((sum, item) => sum + item.total, 0);
+      const diff = Math.abs(total - target);
+      
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestCombination = combination;
+      }
+      
+      // Jika menemukan yang exact, langsung return
+      if (diff === 0) {
+        return combination;
+      }
+    }
+  }
+  
+  // Jika tidak ada kombinasi yang cukup, ambil yang terdekat
+  if (bestCombination.length === 0) {
+    // Fallback: ambil dari terkecil
+    const fallback = [];
+    let remaining = target;
+    
+    papers.sort((a, b) => a.value - b.value);
+    
+    for (const paper of papers) {
+      if (remaining <= 0) break;
+      
+      const take = Math.min(paper.count, Math.floor(remaining / paper.value));
+      if (take > 0) {
+        fallback.push({
+          label: paper.label,
+          count: take,
+          total: take * paper.value,
+          type: 'paper',
+          value: paper.value
+        });
+        remaining -= take * paper.value;
+      }
+    }
+    
+    return fallback;
+  }
+  
+  return bestCombination;
+}
+    
+    // Fungsi helper untuk menyesuaikan alokasi ke target
+    function adjustAllocationToTarget(allocation: AllocationItem[], currentTotal: number) {
+      let totalAllocated = currentTotal;
+      
+      if (totalAllocated > MODAL_TARGET) {
+        // Kurangi dari yang terbesar (prioritas kurangi uang kertas besar dulu)
+        allocation.sort((a, b) => {
+          // Prioritas: 1. Uang kertas besar, 2. Uang kertas kecil, 3. Koin
+          if (a.type === 'paper' && b.type === 'coin') return -1;
+          if (a.type === 'coin' && b.type === 'paper') return 1;
+          return b.value - a.value; // Dari nilai terbesar
+        });
+        
         let excess = totalAllocated - MODAL_TARGET;
         
         for (let item of allocation) {
@@ -126,241 +352,36 @@ function App() {
         }
         
         // Hapus item dengan count 0
-        const filteredAllocation = allocation.filter(item => item.count > 0);
-        return {
-          allocation: filteredAllocation,
-          totalAllocated: Math.min(MODAL_TARGET, totalAllocated),
-          isExact: totalAllocated >= MODAL_TARGET,
-          remainingTarget: Math.max(0, MODAL_TARGET - totalAllocated),
-          smallMoneyUsed: filteredAllocation
-            .filter(item => item.type === 'coin' || item.value <= 5000)
-            .reduce((sum, item) => sum + item.total, 0)
-        };
+        allocation = allocation.filter(item => item.count > 0);
       }
-
+      
       const smallMoneyUsed = allocation
         .filter(item => item.type === 'coin' || item.value <= 5000)
         .reduce((sum, item) => sum + item.total, 0);
-
+      
       return {
-        allocation,
-        totalAllocated,
+        allocation: allocation.sort((a, b) => a.value - b.value),
+        totalAllocated: Math.min(MODAL_TARGET, totalAllocated),
         isExact: totalAllocated >= MODAL_TARGET,
         remainingTarget: Math.max(0, MODAL_TARGET - totalAllocated),
         smallMoneyUsed
       };
     }
-
-    // ALGORITMA OTOMATIS YANG BENAR
-    const allocation: AllocationItem[] = [];
-    let remainingTarget = MODAL_TARGET;
-    
-    // FASE 1: Ambil SEMUA koin dan uang kecil (1k, 2k, 5k)
-    const smallDenoms = DENOMINATIONS.filter(d => 
-      d.type === 'coin' || d.value <= 5000
-    ).sort((a, b) => a.value - b.value); // dari terkecil
-    
-    const smallAllocation: AllocationItem[] = [];
-    let smallTotal = 0;
-    
-    for (const den of smallDenoms) {
-      const available = counts[den.value] || 0;
-      if (available > 0) {
-        // AMBIL SEMUA yang tersedia
-        const totalValue = den.value * available;
-        smallAllocation.push({
-          label: den.label,
-          count: available,
-          total: totalValue,
-          type: den.type,
-          value: den.value
-        });
-        smallTotal += totalValue;
-      }
-    }
-    
-    // FASE 2: Hitung berapa yang bisa kita ambil dari kecil
-    // Kita ingin mengambil sebanyak mungkin kecil, tapi tidak melebihi 300.000
-    let smallToTake = 0;
-    let smallMoneyUsed = 0;
-    
-    if (smallTotal <= MODAL_TARGET) {
-      // Jika total kecil ≤ 300.000, ambil semua
-      allocation.push(...smallAllocation);
-      smallMoneyUsed = smallTotal;
-      remainingTarget -= smallTotal;
-    } else {
-      // Jika total kecil > 300.000, ambil sebagian
-      // Ambil dari yang terkecil dulu
-      smallAllocation.sort((a, b) => a.value - b.value);
-      
-      for (const item of smallAllocation) {
-        if (remainingTarget <= 0) break;
-        
-        const maxCanTake = Math.min(
-          item.count,
-          Math.floor(remainingTarget / item.value)
-        );
-        
-        if (maxCanTake > 0) {
-          allocation.push({
-            ...item,
-            count: maxCanTake,
-            total: maxCanTake * item.value
-          });
-          smallMoneyUsed += maxCanTake * item.value;
-          remainingTarget -= maxCanTake * item.value;
-        }
-      }
-    }
-    
-    // FASE 3: Lengkapi dengan uang besar (10k, 20k, 50k, 100k)
-    if (remainingTarget > 0) {
-      const largeDenoms = DENOMINATIONS
-        .filter(d => d.value > 5000)
-        .sort((a, b) => a.value - b.value); // dari terkecil
-      
-      for (const den of largeDenoms) {
-        if (remainingTarget <= 0) break;
-        
-        const available = counts[den.value] || 0;
-        if (available > 0) {
-          // Cari jumlah yang tepat
-          const needed = Math.ceil(remainingTarget / den.value);
-          let canTake = Math.min(available, needed);
-          
-          // Jika mengambil ini membuat lebih, coba kurangi
-          if (canTake > 0 && (den.value * canTake) > remainingTarget) {
-            // Coba dari 1 sampai canTake
-            for (let t = canTake; t >= 1; t--) {
-              if ((den.value * t) <= remainingTarget) {
-                canTake = t;
-                break;
-              }
-            }
-          }
-          
-          // Jika masih lebih, mungkin kita perlu ambil lebih sedikit dari kecil
-          if (canTake > 0 && (den.value * canTake) > remainingTarget) {
-            // Skip pecahan ini, cari yang lebih kecil
-            continue;
-          }
-          
-          if (canTake > 0) {
-            allocation.push({
-              label: den.label,
-              count: canTake,
-              total: den.value * canTake,
-              type: den.type,
-              value: den.value
-            });
-            remainingTarget -= den.value * canTake;
-          }
-        }
-      }
-    }
-    
-    // FASE 4: Optimasi akhir - coba tepatkan ke 300.000
-    const totalAllocated = allocation.reduce((sum, item) => sum + item.total, 0);
-    
-    if (totalAllocated !== MODAL_TARGET) {
-      const diff = MODAL_TARGET - totalAllocated;
-      
-      if (diff > 0) {
-        // Kurang, coba tambah dari kecil
-        const availableSmall = DENOMINATIONS
-          .filter(d => d.type === 'coin' || d.value <= 5000)
-          .map(den => {
-            const allocated = allocation.find(a => a.value === den.value);
-            const allocatedCount = allocated ? allocated.count : 0;
-            const totalCount = counts[den.value] || 0;
-            const available = totalCount - allocatedCount;
-            return { den, available };
-          })
-          .filter(item => item.available > 0)
-          .sort((a, b) => a.den.value - b.den.value); // dari terkecil
-        
-        for (const { den, available } of availableSmall) {
-          if (diff <= 0) break;
-          
-          const canAdd = Math.min(available, Math.floor(diff / den.value));
-          if (canAdd > 0) {
-            const existing = allocation.find(a => a.value === den.value);
-            if (existing) {
-              existing.count += canAdd;
-              existing.total += canAdd * den.value;
-            } else {
-              allocation.push({
-                label: den.label,
-                count: canAdd,
-                total: canAdd * den.value,
-                type: den.type,
-                value: den.value
-              });
-            }
-            remainingTarget -= canAdd * den.value;
-            smallMoneyUsed += canAdd * den.value;
-          }
-        }
-      } else if (diff < 0) {
-        // Lebih, kurangi dari terbesar
-        const excess = -diff;
-        allocation.sort((a, b) => b.value - a.value); // dari terbesar
-        
-        for (let item of allocation) {
-          if (excess <= 0) break;
-          
-          const reduceCount = Math.min(
-            item.count,
-            Math.ceil(excess / item.value)
-          );
-          
-          if (reduceCount > 0) {
-            item.count -= reduceCount;
-            item.total -= reduceCount * item.value;
-            remainingTarget += reduceCount * item.value;
-            
-            if (item.type === 'coin' || item.value <= 5000) {
-              smallMoneyUsed -= reduceCount * item.value;
-            }
-          }
-        }
-        
-        // Hapus item dengan count 0
-        const filtered = allocation.filter(item => item.count > 0);
-        allocation.length = 0;
-        allocation.push(...filtered);
-      }
-    }
-    
-    // Hitung ulang total
-    const finalTotal = allocation.reduce((sum, item) => sum + item.total, 0);
-    
-    return {
-      allocation: allocation.sort((a, b) => a.value - b.value), // urut dari kecil
-      totalAllocated: finalTotal,
-      isExact: finalTotal >= MODAL_TARGET,
-      remainingTarget: Math.max(0, MODAL_TARGET - finalTotal),
-      smallMoneyUsed: allocation
-        .filter(item => item.type === 'coin' || item.value <= 5000)
-        .reduce((sum, item) => sum + item.total, 0)
-    };
   }, [counts, manualAllocation]);
 
   const { allocation, totalAllocated, isExact, remainingTarget, smallMoneyUsed } = findOptimalAllocation;
   const netIncome = totalGross - MODAL_TARGET;
+  const isExact300K = totalAllocated === MODAL_TARGET;
 
   // Hitung alokasi pendapatan bersih
   const calculateIncomeAllocation = useMemo((): IncomeAllocation[] => {
     const incomeAllocation: IncomeAllocation[] = [];
     const modalUsedCounts: Record<number, number> = {};
     
-    // Hitung berapa yang dipakai untuk modal
     allocation.forEach(item => {
       modalUsedCounts[item.value] = item.count;
     });
 
-    // Hitung sisa uang untuk pendapatan
     DENOMINATIONS.forEach(den => {
       const totalCount = counts[den.value] || 0;
       const modalCount = modalUsedCounts[den.value] || 0;
@@ -377,7 +398,7 @@ function App() {
       }
     });
 
-    return incomeAllocation.sort((a, b) => b.value - a.value); // Dari terbesar
+    return incomeAllocation.sort((a, b) => b.value - a.value);
   }, [counts, allocation]);
 
   const formatIDR = (num: number) => new Intl.NumberFormat('id-ID').format(num);
@@ -440,17 +461,7 @@ function App() {
     });
   };
 
-  // Hitung statistik
-  const totalSmallMoney = DENOMINATIONS
-    .filter(d => d.type === 'coin' || d.value <= 5000)
-    .reduce((sum, den) => sum + (den.value * (counts[den.value] || 0)), 0);
-
-  const smallMoneyPercentage = MODAL_TARGET > 0 
-    ? (smallMoneyUsed / MODAL_TARGET) * 100 
-    : 0;
-
   const hasManualEdit = Object.values(manualAllocation).some(count => count > 0);
-  const isExact300K = totalAllocated === MODAL_TARGET;
 
   return (
     <div className={`min-h-screen transition-colors ${darkMode ? 'dark bg-gray-900' : 'bg-gray-50'}`}>
@@ -461,9 +472,9 @@ function App() {
           <div>
             <h1 className="text-3xl font-bold text-gray-800 dark:text-white flex items-center gap-2">
               <Target className="text-blue-600 dark:text-blue-400" size={28} />
-              <span className="text-blue-600 dark:text-blue-400">KASIR</span> OPTIMAL
+              <span className="text-blue-600 dark:text-blue-400">KASIR</span> SIMPLE
             </h1>
-            <p className="text-gray-500 dark:text-gray-400">Alokasi Modal Tepat Rp 300.000</p>
+            <p className="text-gray-500 dark:text-gray-400">Koin ambil semua • Fokus optimasi uang kertas</p>
           </div>
           
           <div className="flex gap-2">
@@ -490,7 +501,12 @@ function App() {
             <div className="text-2xl font-bold text-gray-800 dark:text-white">
               Rp {formatIDR(totalGross)}
             </div>
-            <div className="text-sm text-gray-500 dark:text-gray-400 mt-2">Total Uang Kas</div>
+            <div className="text-sm text-gray-500 dark:text-gray-400 mt-2">
+              <div>Total Uang Kas</div>
+              <div className="text-xs mt-1">
+                Kertas: Rp {formatIDR(totalPaperMoney)} • Koin: Rp {formatIDR(totalCoinMoney)}
+              </div>
+            </div>
           </div>
 
           <div className={`p-6 rounded-2xl ${darkMode ? 'bg-gray-800' : 'bg-white'} border ${darkMode ? 'border-gray-700' : 'border-gray-200'}`}>
@@ -538,15 +554,10 @@ function App() {
 
           <div className={`p-6 rounded-2xl ${darkMode ? 'bg-gray-800' : 'bg-white'} border ${darkMode ? 'border-gray-700' : 'border-gray-200'}`}>
             <div className="text-2xl font-bold text-purple-600 dark:text-purple-400">
-              {Math.round(smallMoneyPercentage)}%
+              {Math.round((smallMoneyUsed / MODAL_TARGET) * 100)}%
             </div>
-            <div className="text-sm text-gray-500 dark:text-gray-400 mt-2">Modal Recehan</div>
-            <div className="mt-4 h-2 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden">
-              <div 
-                className="h-full bg-purple-500 transition-all duration-500"
-                style={{ width: `${Math.min(100, smallMoneyPercentage)}%` }}
-              />
-            </div>
+            <div className="text-sm text-gray-500 dark:text-gray-400 mt-2">Recehan untuk Modal</div>
+            <div className="text-xs text-gray-500 mt-1">(Koin + Uang Kecil)</div>
           </div>
         </div>
 
@@ -566,7 +577,9 @@ function App() {
                   return (
                     <div 
                       key={den.value}
-                      className={`p-4 rounded-xl border-2 ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'}`}
+                      className={`p-4 rounded-xl border-2 ${darkMode ? 'bg-gray-800 border-gray-700' : 'bg-white border-gray-200'} ${
+                        den.type === 'coin' ? 'border-l-4 border-l-amber-500' : 'border-l-4 border-l-blue-500'
+                      }`}
                     >
                       <div className="flex items-center justify-between mb-3">
                         <div className="flex items-center gap-3">
@@ -576,6 +589,11 @@ function App() {
                           <div>
                             <div className="font-bold text-lg">{den.label}</div>
                             <div className="text-sm text-gray-500">Rp {formatIDR(den.value)}</div>
+                            {den.type === 'coin' && (
+                              <div className="text-xs text-amber-600 dark:text-amber-400 mt-1">
+                                ⚡ Ambil semua untuk modal
+                              </div>
+                            )}
                           </div>
                         </div>
                         
@@ -622,6 +640,21 @@ function App() {
                 })}
               </div>
             </div>
+
+            {/* Info Panel */}
+            <div className={`p-4 rounded-xl ${darkMode ? 'bg-blue-900/20 border-blue-800' : 'bg-blue-50 border-blue-200'} border`}>
+              <div className="flex items-start gap-3">
+                <Info className={`mt-0.5 ${darkMode ? 'text-blue-400' : 'text-blue-600'}`} size={18} />
+                <div className="text-sm">
+                  <div className="font-bold mb-1">Cara Kerja Sistem:</div>
+                  <div className="text-gray-600 dark:text-gray-400">
+                    1. <span className="font-bold text-amber-600">Koin ambil semua</span> untuk modal<br/>
+                    2. Optimasi <span className="font-bold text-blue-600">uang kertas</span> untuk mencapai 300.000<br/>
+                    3. Sisa = pendapatan bersih untuk dicatat
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
 
           {/* Alokasi Modal Panel */}
@@ -651,84 +684,67 @@ function App() {
                 </div>
               </div>
 
-              <div className="space-y-3 mb-6 max-h-96 overflow-y-auto pr-2">
+              <div className="space-y-4 mb-6 max-h-96 overflow-y-auto pr-2">
                 {allocation.length > 0 ? (
-                  allocation.map((item, idx) => {
-                    const totalAvailable = counts[item.value] || 0;
-                    const manualCount = manualAllocation[item.value];
-                    const isManual = manualCount !== undefined;
-                    
-                    return (
-                      <div key={idx} className="space-y-2">
-                        <div className="flex items-center justify-between">
-                          <div className="flex items-center gap-3">
-                            <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${item.type === 'coin' ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400' : 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400'}`}>
-                              {item.type === 'coin' ? <Coins size={18} /> : <Banknote size={18} />}
-                            </div>
-                            <div>
-                              <div className="font-bold">{item.label}</div>
-                              <div className="text-sm text-gray-500">
-                                {editingModal === item.value ? (
-                                  <div className="flex items-center gap-2">
-                                    <input
-                                      type="number"
-                                      value={modalEditValue}
-                                      onChange={(e) => setModalEditValue(e.target.value)}
-                                      className="w-16 px-2 py-1 border rounded bg-white dark:bg-gray-700"
-                                      min="0"
-                                      max={totalAvailable}
-                                    />
-                                    <button
-                                      onClick={() => handleSaveEdit(item.value)}
-                                      className="p-1 text-green-600 hover:text-green-700"
-                                    >
-                                      <Save size={14} />
-                                    </button>
-                                    <button
-                                      onClick={handleCancelEdit}
-                                      className="p-1 text-red-600 hover:text-red-700"
-                                    >
-                                      <X size={14} />
-                                    </button>
-                                  </div>
-                                ) : (
-                                  <div className="flex items-center gap-2">
-                                    <span>{item.count} lembar</span>
-                                    <div className="flex gap-1">
-                                      <button
-                                        onClick={() => handleStartEdit(item)}
-                                        className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
-                                        title="Edit jumlah"
-                                      >
-                                        <Edit2 size={12} />
-                                      </button>
-                                      {isManual && (
-                                        <button
-                                          onClick={() => handleResetAllocation(item.value)}
-                                          className="p-1 text-red-400 hover:text-red-600 dark:hover:text-red-300"
-                                          title="Reset ke otomatis"
-                                        >
-                                          <RotateCcw size={12} />
-                                        </button>
-                                      )}
-                                    </div>
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          </div>
-                          <div className="text-right">
-                            <div className="font-bold text-lg">Rp {formatIDR(item.total)}</div>
-                          </div>
+                  <>
+                    {/* Koin Section */}
+                    {allocation.filter(item => item.type === 'coin').length > 0 && (
+                      <div className="mb-4">
+                        <div className="flex items-center gap-2 mb-3">
+                          <Coins size={18} className="text-amber-600 dark:text-amber-400" />
+                          <h4 className="font-bold text-gray-700 dark:text-gray-300">Koin (Ambil Semua)</h4>
                         </div>
-                        <div className="h-1.5 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden">
-                          <div 
-                            className={`h-full ${item.type === 'coin' ? 'bg-amber-500' : 'bg-blue-500'}`}
-                          />
+                        <div className="space-y-2">
+                          {allocation
+                            .filter(item => item.type === 'coin')
+                            .map((item, idx) => (
+                              <AllocationItemDisplay 
+                                key={idx}
+                                item={item}
+                                counts={counts}
+                                editingModal={editingModal}
+                                modalEditValue={modalEditValue}
+                                setModalEditValue={setModalEditValue}
+                                handleStartEdit={handleStartEdit}
+                                handleSaveEdit={handleSaveEdit}
+                                handleCancelEdit={handleCancelEdit}
+                                handleResetAllocation={handleResetAllocation}
+                                manualAllocation={manualAllocation}
+                              />
+                            ))}
                         </div>
                       </div>
-                    );
-                  })
+                    )}
+
+                    {/* Uang Kertas Section */}
+                    {allocation.filter(item => item.type === 'paper').length > 0 && (
+                      <div>
+                        <div className="flex items-center gap-2 mb-3">
+                          <Banknote size={18} className="text-blue-600 dark:text-blue-400" />
+                          <h4 className="font-bold text-gray-700 dark:text-gray-300">Uang Kertas (Dioptimasi)</h4>
+                        </div>
+                        <div className="space-y-2">
+                          {allocation
+                            .filter(item => item.type === 'paper')
+                            .map((item, idx) => (
+                              <AllocationItemDisplay 
+                                key={idx}
+                                item={item}
+                                counts={counts}
+                                editingModal={editingModal}
+                                modalEditValue={modalEditValue}
+                                setModalEditValue={setModalEditValue}
+                                handleStartEdit={handleStartEdit}
+                                handleSaveEdit={handleSaveEdit}
+                                handleCancelEdit={handleCancelEdit}
+                                handleResetAllocation={handleResetAllocation}
+                                manualAllocation={manualAllocation}
+                              />
+                            ))}
+                        </div>
+                      </div>
+                    )}
+                  </>
                 ) : (
                   <div className="text-center py-8 text-gray-500">
                     Masukkan jumlah uang untuk melihat alokasi modal
@@ -906,12 +922,116 @@ function App() {
 
         {/* Footer */}
         <div className="mt-8 pt-6 border-t border-gray-200 dark:border-gray-800 text-center text-sm text-gray-500">
-          <p>KASIR OPTIMAL v7 • Algoritma optimal untuk alokasi modal tepat Rp 300.000</p>
-          <p className="mt-1">Prioritas uang kecil • Tepat 300.000 • Pendapatan bersih otomatis terhitung</p>
+          <p>KASIR SIMPLE v8 • Sistem sederhana: Koin ambil semua, optimasi uang kertas untuk modal</p>
+          <p className="mt-1">Modal tetap Rp 300.000 • Tidak ada algoritma kompleks • Mudah digunakan</p>
         </div>
       </div>
     </div>
   );
 }
+
+// Komponen untuk menampilkan item alokasi
+function AllocationItemDisplay({ 
+  item, 
+  counts, 
+  editingModal, 
+  modalEditValue, 
+  setModalEditValue,
+  handleStartEdit,
+  handleSaveEdit,
+  handleCancelEdit,
+  handleResetAllocation,
+  manualAllocation
+}: any) {
+  const totalAvailable = counts[item.value] || 0;
+  const manualCount = manualAllocation[item.value];
+  const isManual = manualCount !== undefined;
+  const isCoin = item.type === 'coin';
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-3">
+          <div className={`w-10 h-10 rounded-lg flex items-center justify-center ${isCoin ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400' : 'bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400'}`}>
+            {isCoin ? <Coins size={18} /> : <Banknote size={18} />}
+          </div>
+          <div>
+            <div className="font-bold">{item.label}</div>
+            <div className="text-sm text-gray-500">
+              {editingModal === item.value ? (
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    value={modalEditValue}
+                    onChange={(e) => setModalEditValue(e.target.value)}
+                    className="w-16 px-2 py-1 border rounded bg-white dark:bg-gray-700"
+                    min="0"
+                    max={totalAvailable}
+                    disabled={isCoin && !isManual} // Disable edit untuk koin otomatis
+                  />
+                  <button
+                    onClick={() => handleSaveEdit(item.value)}
+                    className="p-1 text-green-600 hover:text-green-700"
+                    disabled={isCoin && !isManual}
+                  >
+                    <Save size={14} />
+                  </button>
+                  <button
+                    onClick={handleCancelEdit}
+                    className="p-1 text-red-600 hover:text-red-700"
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <span>
+                    {item.count} lembar {isCoin && !isManual && <span className="text-amber-600">(semua)</span>}
+                  </span>
+                  {(!isCoin || isManual) && (
+                    <div className="flex gap-1">
+                      <button
+                        onClick={() => handleStartEdit(item)}
+                        className="p-1 text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
+                        title="Edit jumlah"
+                      >
+                        <Edit2 size={12} />
+                      </button>
+                      {isManual && (
+                        <button
+                          onClick={() => handleResetAllocation(item.value)}
+                          className="p-1 text-red-400 hover:text-red-600 dark:hover:text-red-300"
+                          title="Reset ke otomatis"
+                        >
+                          <RotateCcw size={12} />
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+        <div className="text-right">
+          <div className="font-bold text-lg">Rp {formatIDR(item.total)}</div>
+          {isCoin && !isManual && (
+            <div className="text-xs text-amber-600 dark:text-amber-400">
+              Auto
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="h-1.5 bg-gray-200 dark:bg-gray-700 rounded-full overflow-hidden">
+        <div 
+          className={`h-full ${isCoin ? 'bg-amber-500' : 'bg-blue-500'}`}
+        />
+      </div>
+    </div>
+  );
+}
+
+// Helper function untuk format currency
+const formatIDR = (num: number) => new Intl.NumberFormat('id-ID').format(num);
 
 export default App;
